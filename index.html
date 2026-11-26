@@ -135,7 +135,7 @@
                 <div class="mt-6 pt-5 border-t border-slate-100 space-y-2 text-xs text-slate-600">
                     <p class="font-extrabold text-slate-800 uppercase tracking-wider text-[11px]">Peraturan Ujian Online:</p>
                     <p><span class="font-black text-blue-600">01.</span> Jika jaringan terputus sebelum menekan tombol <strong>Selesai</strong> (dan pelanggaran &lt; 10x), Anda dapat masuk kembali untuk <strong>menyambung sisa waktu</strong>. Setelah menekan <strong>Selesai</strong>, mengulang ujian wajib meminta <strong>Reset</strong> Admin.</p>
-                    <p><span class="font-black text-blue-600">02.</span> Dilarang keluar aplikasi, pindah tab, mengambil <strong>Screenshot / Rekam Layar</strong>, menyalin/menerjemahkan teks, atau menggunakan <em>Split Screen</em>.</p>
+                    <p><span class="font-black text-blue-600">02.</span> Dilarang keluar aplikasi, pindah tab, menggunakan <strong>Telusuri / Gemini / Circle to Search</strong>, mengambil <strong>Screenshot</strong>, menyalin/menerjemahkan teks, atau menggunakan <em>Split Screen</em>.</p>
                     <p><span class="font-black text-blue-600">03.</span> Pelanggaran otomatis tercatat ke server Pengawas (maksimal <strong>10 kali</strong> sebelum akun dikunci permanen).</p>
                 </div>
             </div>
@@ -592,6 +592,7 @@
                 examEndTime: null,
                 timerInterval: null,
                 heartbeatTimer: null,
+                focusGuardInterval: null,
                 unlockPollInterval: null,
                 adminRefreshInterval: null,
                 isExamActive: false,
@@ -609,6 +610,8 @@
                 lastViolationTimestamp: 0,
                 lastViewportWidth: window.innerWidth,
                 lastViewportHeight: window.innerHeight,
+                lastVisualHeight: window.visualViewport ? window.visualViewport.height : window.innerHeight,
+                wasWindowFocused: true,
                 touchStartTime: 0,
                 isPointerInsideIframe: false,
                 adminSessions: []
@@ -730,14 +733,6 @@
                 const base = stripDurationTagFromReason(state.lastViolationReason || '-');
                 const breakdown = formatViolationDurationBreakdown(state.violationDurations);
                 return breakdown ? (base + ' [Durasi: ' + breakdown + ']') : base;
-            }
-
-            function formatSeconds(sec) {
-                const s = Math.max(0, Math.floor(Number(sec) || 0));
-                if (s < 60) return s + ' detik';
-                const m = Math.floor(s / 60);
-                const rem = s % 60;
-                return rem > 0 ? (m + ' menit ' + rem + ' detik') : (m + ' menit');
             }
 
             function formatClock(isoStr) {
@@ -1076,7 +1071,6 @@
                         const existingLocal = getSavedActiveSession(state.studentClass, state.studentName, sub.title);
 
                         if (!match) {
-                            // Pertahankan kunci lokal jika ujian sudah ditandai selesai di perangkat ini
                             if (!existingLocal && !isExamAttempted(state.studentClass, state.studentName, sub.title)) {
                                 setExamAttempted(state.studentClass, state.studentName, sub.title, false);
                             }
@@ -1178,7 +1172,6 @@
                     return;
                 }
 
-                // Verifikasi langsung ke server sebelum membuka soal agar sesi FINISHED/LOCKED tidak bisa dibuka ulang
                 await syncAttemptedStatusWithServer();
                 if (state.isLocked || isExamAttempted(state.studentClass, state.studentName, sub.title)) {
                     renderSubjectsGrid();
@@ -1189,9 +1182,10 @@
                 state.currentSubject = sub;
                 state.isExamActive = true;
                 state.isLocked = false;
+                state.wasWindowFocused = true;
+                state.lastVisualHeight = window.visualViewport ? window.visualViewport.height : window.innerHeight;
 
                 if (savedActive && savedActive.examEndTime && savedActive.examEndTime > Date.now()) {
-                    // Sambung sesi sebelumnya (saat jaringan terputus/refresh)
                     state.sessionId = savedActive.sessionId;
                     state.examStartedAt = savedActive.examStartedAt || new Date().toISOString();
                     state.examEndTime = savedActive.examEndTime;
@@ -1201,7 +1195,6 @@
                     state.totalAwaySeconds = Math.max(sumDur, Number(savedActive.totalAwaySeconds || 0));
                     state.lastViolationReason = savedActive.lastViolationReason || '-';
                 } else {
-                    // Sesi baru
                     state.sessionId = 'SES_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7).toUpperCase();
                     state.examStartedAt = new Date().toISOString();
                     state.examEndTime = Date.now() + (sub.durationMinutes * 60 * 1000);
@@ -1219,11 +1212,11 @@
                 el.iframeExamView.classList.remove('hidden');
                 el.iframeLoader.classList.remove('hidden');
 
-                // Muat URL asli Google Form tanpa memaksa parameter yang memotong tampilan
                 el.examIframe.src = sub.url;
 
                 startExamTimer();
                 startHeartbeatSync();
+                startFocusGuard();
                 syncSessionToServer('ACTIVE');
             }
 
@@ -1268,6 +1261,10 @@
                 if (state.timerInterval) {
                     clearInterval(state.timerInterval);
                     state.timerInterval = null;
+                }
+                if (state.focusGuardInterval) {
+                    clearInterval(state.focusGuardInterval);
+                    state.focusGuardInterval = null;
                 }
                 state.examEndTime = null;
                 el.examTimer.textContent = '--:--:--';
@@ -1327,10 +1324,8 @@
 
                 const fullUrl = APPS_SCRIPT_WEB_APP_URL + '?' + params.toString();
 
-                // Jalur 1: Fetch non-preflight
                 fetch(fullUrl, { keepalive: true }).catch(() => {});
 
-                // Jalur 2: Image Beacon (menjamin pengiriman saat HP berpindah/menutup aplikasi)
                 try {
                     const beacon = new Image();
                     beacon.src = fullUrl;
@@ -1347,7 +1342,7 @@
             }
 
             // =================================================================
-            // PELANGGARAN, ANTI-SCREENSHOT, ANTI-BLOK TEKS & KUNCI 10X
+            // PELANGGARAN, ANTI-GEMINI/TELUSURI ANDROID, ANTI-SCREENSHOT & KUNCI
             // =================================================================
             function updateViolationUI() {
                 el.violationCountText.textContent = state.violations + '/' + MAX_VIOLATIONS;
@@ -1398,7 +1393,6 @@
                     );
 
                     if (!match) {
-                        // Data belum sempat masuk ke server saat HP offline -> kirim ulang sekarang
                         syncSessionToServer('LOCKED');
                         return;
                     }
@@ -1483,6 +1477,24 @@
                 }
             }
 
+            // Pemantau fokus aktif setiap 350ms untuk mendeteksi panel Telusuri / Gemini / Assistant Overlay di Android
+            function startFocusGuard() {
+                if (state.focusGuardInterval) clearInterval(state.focusGuardInterval);
+                state.focusGuardInterval = setInterval(() => {
+                    if (!state.isExamActive || !state.currentSubject || state.isUnloading || state.isLocked) return;
+                    if (document.hidden || state.screenOffSuspected) return;
+
+                    const hasFocus = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+                    if (state.wasWindowFocused && !hasFocus) {
+                        state.wasWindowFocused = false;
+                        recordViolation('Terdeteksi membuka panel Telusuri / Gemini / Aplikasi Overlay di atas soal.', true);
+                    } else if (!state.wasWindowFocused && hasFocus) {
+                        state.wasWindowFocused = true;
+                        finalizeAwayDuration();
+                    }
+                }, 350);
+            }
+
             el.examIframe.addEventListener('load', () => {
                 el.iframeLoader.classList.add('hidden');
             });
@@ -1515,7 +1527,7 @@
                     }
                     const sinceBlurMs = Date.now() - (state.lastBlurTime || 0);
                     // Pola layar HP/PC mati otomatis atau dikunci manual (screen off / display sleep):
-                    // blur & hidden terjadi serentak (<= 250ms) atau hidden muncul tanpa blur terpisah.
+                    // blur & hidden terjadi serentak (<= 250ms).
                     if (sinceBlurMs <= 250) {
                         state.screenOffSuspected = true;
                     } else {
@@ -1528,13 +1540,13 @@
                         state.pendingVisibilityTimer = null;
                     }
                     state.screenOffSuspected = false;
+                    state.wasWindowFocused = true;
                     finalizeAwayDuration();
                 }
             });
 
             window.addEventListener('pagehide', () => {
                 if (!state.isExamActive || !state.currentSubject || state.isUnloading) return;
-                // Jika pagehide muncul setelah pola layar mati otomatis/manual (screenOffSuspected), jangan hitung pelanggaran
                 if (state.screenOffSuspected) return;
                 if (state.pendingVisibilityTimer) {
                     clearTimeout(state.pendingVisibilityTimer);
@@ -1543,18 +1555,19 @@
                 recordViolation('Meninggalkan halaman ujian (Home / Recent Apps).', true);
             });
 
-            // 2. Kehilangan fokus jendela (Screenshot / Panel Notifikasi / Split Screen)
+            // 2. Kehilangan fokus jendela (Android Telusuri / Gemini Overlay / Circle to Search / Screenshot / Split Screen)
             window.addEventListener('blur', () => {
                 if (!state.isExamActive || !state.currentSubject || state.isUnloading) return;
                 state.lastBlurTime = Date.now();
-                if (state.isPointerInsideIframe) return;
+                state.wasWindowFocused = false;
 
                 if (state.pendingBlurTimer) clearTimeout(state.pendingBlurTimer);
                 state.pendingBlurTimer = setTimeout(() => {
-                    if (!document.hidden && !state.screenOffSuspected && !state.isUnloading && document.activeElement !== el.examIframe && state.isExamActive && state.currentSubject) {
-                        recordViolation('Terdeteksi keluar fokus layar (Screenshot / Panel Notifikasi / Split Screen).', true);
+                    const hasFocus = typeof document.hasFocus === 'function' ? document.hasFocus() : false;
+                    if (!document.hidden && !state.screenOffSuspected && !state.isUnloading && !hasFocus && state.isExamActive && state.currentSubject) {
+                        recordViolation('Terdeteksi keluar fokus layar (Telusuri / Gemini / Screenshot / Split Screen).', true);
                     }
-                }, 450);
+                }, 320);
             });
 
             window.addEventListener('focus', () => {
@@ -1567,10 +1580,11 @@
                     state.pendingVisibilityTimer = null;
                 }
                 state.screenOffSuspected = false;
+                state.wasWindowFocused = true;
                 finalizeAwayDuration();
             });
 
-            // 3. Perubahan dimensi layar / Split Screen / Floating Window / Toolbar Screenshot
+            // 3. Perubahan dimensi layar / Split Screen / Floating Window / Bottom Sheet Gemini
             window.addEventListener('resize', () => {
                 if (!state.isExamActive || !state.currentSubject) return;
                 const wDiff = Math.abs(window.innerWidth - state.lastViewportWidth);
@@ -1581,6 +1595,19 @@
                     recordViolation('Perubahan ukuran layar terdeteksi (Split Screen / Screenshot / Floating App).', false);
                 }
             });
+
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', () => {
+                    if (!state.isExamActive || !state.currentSubject || document.hidden) return;
+                    const vHeight = window.visualViewport.height;
+                    const diff = Math.abs(vHeight - state.lastVisualHeight);
+                    state.lastVisualHeight = vHeight;
+                    const hasFocus = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+                    if (!hasFocus && diff > 80) {
+                        recordViolation('Panel overlay pencarian / Gemini / Split Screen terdeteksi.', true);
+                    }
+                });
+            }
 
             // 4. Anti-Blok Teks, Anti-Copy-Paste & Anti-Terjemahan (Android, iOS & Desktop)
             document.addEventListener('selectstart', (e) => {
@@ -1594,7 +1621,7 @@
                 const sel = window.getSelection ? window.getSelection() : null;
                 if (sel && sel.toString().trim().length > 0) {
                     try { sel.removeAllRanges(); } catch (_) {}
-                    recordViolation('Terdeteksi upaya memblokir teks soal untuk menyalin/menerjemahkan.', false);
+                    recordViolation('Terdeteksi upaya memblokir teks soal untuk menyalin/telusuri.', false);
                 }
             });
 
@@ -1603,7 +1630,7 @@
                 if (tag === 'INPUT' || tag === 'TEXTAREA') return;
                 e.preventDefault();
                 if (state.isExamActive && state.currentSubject) {
-                    recordViolation('Membuka menu konteks / tahan layar (Copy/Terjemahan diblokir).', false);
+                    recordViolation('Membuka menu konteks / tahan layar (Copy/Telusuri diblokir).', false);
                 }
             });
 
@@ -1618,7 +1645,6 @@
                 });
             });
 
-            // Deteksi long-press di iOS Safari / Android sebelum menu Copy/Translate muncul
             document.addEventListener('touchstart', (e) => {
                 if (e.touches && e.touches.length > 1 && state.isExamActive && state.currentSubject) {
                     recordViolation('Gestur multi-sentuh / tangkapan layar terdeteksi.', false);
@@ -1633,7 +1659,7 @@
                     const sel = window.getSelection ? window.getSelection() : null;
                     if (sel && sel.toString().trim().length > 0) {
                         try { sel.removeAllRanges(); } catch (_) {}
-                        recordViolation('Menahan layar (Long-Press Copy/Terjemahan) terdeteksi.', false);
+                        recordViolation('Menahan layar (Long-Press Copy/Telusuri) terdeteksi.', false);
                     }
                 }
             }, { passive: true });
@@ -1729,6 +1755,7 @@
 
             el.resumeExamBtn.addEventListener('click', () => {
                 el.violationOverlay.classList.add('hidden');
+                state.wasWindowFocused = true;
                 finalizeAwayDuration();
             });
 
@@ -1768,7 +1795,6 @@
                         return;
                     }
 
-                    // Pulihkan otomatis sesi ujian yang sedang berjalan jika halaman ter-reload / refresh
                     const activeMap = getActiveExamSessionsMap();
                     const keys = Object.keys(activeMap);
                     for (let i = 0; i < keys.length; i++) {
@@ -1865,11 +1891,9 @@
                     const sSub = String(item.subjectTitle || '').trim();
                     if (!sName || !sSub || sSub.toLowerCase() === 'portal jadwal') return;
 
-                    // Cocokkan penulisan mata pelajaran dengan data real di Sheet1
                     const realSub = state.subjects.find(s => s.title.toLowerCase() === sSub.toLowerCase());
                     const canonicalSub = realSub ? realSub.title : sSub;
 
-                    // Kunci unik: 1 siswa hanya muncul 1 baris per mata pelajaran
                     const uniqueKey = getStudentSubjectKey(sClass, sName, canonicalSub);
                     const existing = mergedMap.get(uniqueKey);
                     const newTime = new Date(item.lastUpdated || 0).getTime() || 0;
@@ -1892,7 +1916,6 @@
                     }
                 }
 
-                // Sumber 1: Google Apps Script Web App
                 try {
                     const res = await fetch(APPS_SCRIPT_WEB_APP_URL + '?action=get&_ts=' + Date.now());
                     const data = await res.json();
@@ -1901,7 +1924,6 @@
                     }
                 } catch (_) {}
 
-                // Sumber 2: Cadangan langsung tab MONITORING via gviz
                 try {
                     const gvizUrl = 'https://docs.google.com/spreadsheets/d/' + SPREADSHEET_ID + '/gviz/tq?tqx=out:json&sheet=' + encodeURIComponent('MONITORING') + '&_ts=' + Date.now();
                     const gRes = await fetch(gvizUrl);
